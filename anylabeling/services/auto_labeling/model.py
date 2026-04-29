@@ -34,7 +34,10 @@ def _check_model_worker(model_path):
         elif file_extension in [".pth", ".pt"]:
             import torch
 
-            torch.load(model_path, map_location="cpu")
+            try:
+                torch.load(model_path, map_location="cpu", weights_only=False)
+            except TypeError:
+                torch.load(model_path, map_location="cpu")
         else:
             raise ValueError(f"Unsupported model format: {file_extension}")
     except Exception as e:

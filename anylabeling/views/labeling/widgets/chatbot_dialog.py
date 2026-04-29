@@ -5,12 +5,13 @@ import os
 import re
 import shutil
 import threading
+import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from openai import OpenAI
 from PIL import Image
 
-from PyQt6.QtCore import QTimer, Qt, QSize, QPoint, QEvent
+from PyQt6.QtCore import QTimer, Qt, QSize, QPoint, QEvent, QPropertyAnimation
 from PyQt6.QtWidgets import (
     QDialog,
     QHBoxLayout,
@@ -1024,6 +1025,508 @@ class ChatbotDialog(QDialog):
         self.prev_image_btn.setVisible(has_images)
         self.next_image_btn.setVisible(has_images)
 
+    def get_annotation_file_path(self, image_path):
+        """Return the same-name X-AnyLabeling JSON file path for an image."""
+        if not image_path:
+            return None
+
+        base, _ = os.path.splitext(image_path)
+        json_path = base + ".json"
+        if os.path.exists(json_path):
+            return json_path
+        return None
+
+    def points_to_bbox_text(self, points):
+        """Convert label points to a compact bbox-like text description."""
+        if not points:
+            return None
+
+        try:
+            xs = [float(p[0]) for p in points if len(p) >= 2]
+            ys = [float(p[1]) for p in points if len(p) >= 2]
+            if not xs or not ys:
+                return None
+
+            return (
+                f"x1={min(xs):.1f}, y1={min(ys):.1f}, "
+                f"x2={max(xs):.1f}, y2={max(ys):.1f}"
+            )
+        except Exception:
+            return str(points)
+
+    def load_annotation_context(self, image_path, max_shapes=80):
+        """
+        Read the current image's same-name X-AnyLabeling JSON file and convert
+        its annotation data into a concise text context for the vision LLM.
+        """
+        json_path = self.get_annotation_file_path(image_path)
+        if not json_path:
+            return None
+
+        try:
+            with open(json_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception as e:
+            logger.warning(f"Failed to read annotation JSON {json_path}: {e}")
+            return f"当前图片存在同名标注文件，但读取失败：{e}"
+
+        if not isinstance(data, dict):
+            return "当前图片存在同名标注文件，但文件内容不是有效的 JSON 对象。"
+
+        shapes = data.get("shapes", []) or []
+        description = data.get("description", "")
+        checked = data.get("checked", None)
+        image_width = data.get("imageWidth", None)
+        image_height = data.get("imageHeight", None)
+        image_path_in_json = data.get("imagePath", None)
+
+        lines = []
+        lines.append("以下是当前图片对应的 X-AnyLabeling/YOLO 标注结果。")
+        lines.append("注意：这些标注可能来自模型自动检测或人工复核，不保证完全正确，只能作为待核对参考。")
+        lines.append(f"标注文件：{os.path.basename(json_path)}")
+
+        if image_path_in_json:
+            lines.append(f"标注对应图片：{image_path_in_json}")
+        if image_width and image_height:
+            lines.append(f"图像尺寸：{image_width} x {image_height}")
+        if checked is not None:
+            lines.append(f"人工复核状态：{'已复核' if checked else '未复核'}")
+        if description:
+            lines.append(f"图像整体描述：{description}")
+
+        if not shapes:
+            lines.append("标注对象数量：0。当前标注文件中没有 shapes 对象。")
+            return "\n".join(lines)
+
+        lines.append(f"标注对象数量：{len(shapes)}")
+        lines.append("标注对象列表：")
+
+        shown_shapes = shapes[:max_shapes]
+        for index, shape in enumerate(shown_shapes, start=1):
+            if not isinstance(shape, dict):
+                lines.append(f"{index}. 非标准标注对象：{shape}")
+                continue
+
+            label = shape.get("label", "未知类别")
+            shape_type = shape.get("shape_type", "unknown")
+            points = shape.get("points", []) or []
+            score = shape.get("score", None)
+            difficult = shape.get("difficult", False)
+            group_id = shape.get("group_id", None)
+            shape_desc = shape.get("description", "")
+            flags = shape.get("flags", {}) or {}
+            attributes = shape.get("attributes", {}) or {}
+            bbox_text = self.points_to_bbox_text(points)
+
+            item = f"{index}. 类别：{label}；标注类型：{shape_type}"
+            if bbox_text:
+                item += f"；位置：{bbox_text}"
+            if score is not None:
+                item += f"；置信度：{score}"
+            if difficult:
+                item += "；困难目标：是"
+            if group_id is not None:
+                item += f"；组ID：{group_id}"
+            if shape_desc:
+                item += f"；对象描述：{shape_desc}"
+            if flags:
+                item += f"；flags：{json.dumps(flags, ensure_ascii=False)}"
+            if attributes:
+                item += f"；attributes：{json.dumps(attributes, ensure_ascii=False)}"
+
+            lines.append(item)
+
+        if len(shapes) > max_shapes:
+            lines.append(
+                f"由于标注对象较多，仅列出前 {max_shapes} 个，剩余 {len(shapes) - max_shapes} 个未展开。"
+            )
+
+        return "\n".join(lines)
+
+    def build_message_text_with_annotation_context(self, message_text, image_path):
+        """
+        Append image-annotation review instructions to the model input.
+        The visible chat history remains unchanged.
+        """
+        if not image_path:
+            return message_text
+
+        if "@image" not in message_text and "<image>" not in message_text:
+            return message_text
+
+        annotation_context = self.load_annotation_context(image_path)
+        if not annotation_context:
+            annotation_context = (
+                "当前图片没有找到同名 X-AnyLabeling JSON 标注文件。"
+                "请仅根据图片独立判断；只有在目标清晰、位置能够较准确定位时，才输出待复核标注候选。"
+            )
+
+        return (
+            f"{message_text}\n\n"
+            "【当前 YOLO/X-AnyLabeling 标注上下文】\n"
+            f"{annotation_context}\n\n"
+            "【回答语言与结构要求】\n"
+            "1. 必须使用中文回答。\n"
+            "2. 不要盲信标注文件；标注文件可能来自 YOLO 自动检测，可能存在漏检、误检、类别错误、重复框、框偏移或框大小不准。\n"
+            "3. 先根据图片本身进行独立视觉判断，再对照当前标注文件。\n"
+            "4. 回答尽量按以下结构组织：图片独立判断、当前标注结果、差异分析、人工微调建议。\n"
+            "5. 如果图片视觉判断和标注文件不一致，需要明确说明是哪一类问题：漏检、误检、类别错误、重复框、框偏移、框过大或框过小。\n"
+            "6. 所有待标注区域都只是临时复核候选，不是最终确认标签，最终仍由人工确认、修改或删除。\n\n"
+            "【画布临时标注输出规则】\n"
+            "在回答最后，必须额外输出一个 JSON 代码块供程序读取；聊天窗口会自动隐藏该 JSON。\n"
+            "如果没有需要自动画到画布上的候选框，请输出空列表。\n"
+            "bbox 必须是原始图片像素坐标，格式为 [x1, y1, x2, y2]，不是百分比坐标。\n"
+            "坐标系规则：左上角是 (0,0)，x 向右增大，y 向下增大。\n"
+            "只输出你能较准确定位的候选框；如果只能判断存在差异但无法准确定位，请在中文回答中说明，不要为了凑 JSON 而猜框。\n"
+            "不要给已经正确的 YOLO 框重复输出候选框。\n"
+            "对很小、被遮挡、模糊或位置不确定的目标，除非你能给出覆盖目标主体的外接框，否则不要输出候选框。\n"
+            "confidence 表示你对该候选框位置和类别都较可靠的程度；低于 0.85 的候选框程序会自动忽略。\n"
+            "使用这个固定 schema：\n"
+            "```json\n"
+            "{\n"
+            "  \"xanylabeling_review_candidates\": [\n"
+            "    {\n"
+            "      \"action\": \"missing|false_positive|wrong_class|box_adjust|duplicate\",\n"
+            "      \"label\": \"目标类别名称，例如 person\",\n"
+            "      \"bbox\": [x1, y1, x2, y2],\n"
+            "      \"confidence\": 0.0,\n"
+            "      \"reason\": \"简短中文原因\"\n"
+            "    }\n"
+            "  ]\n"
+            "}\n"
+            "```"
+        )
+
+    def strip_review_candidates_json(self, text):
+        """Hide the machine-readable review-candidate JSON from chat display."""
+        if not text or "xanylabeling_review_candidates" not in text:
+            return text
+
+        def remove_if_review_block(match):
+            block = match.group(0)
+            return "" if "xanylabeling_review_candidates" in block else block
+
+        cleaned = re.sub(
+            r"```(?:json)?\s*[\s\S]*?```",
+            remove_if_review_block,
+            text,
+            flags=re.IGNORECASE,
+        ).strip()
+        cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+        return cleaned or text
+
+    def extract_json_object_near_key(self, text, key):
+        """Extract a balanced JSON object that contains key."""
+        key_pos = text.find(key)
+        if key_pos < 0:
+            return None
+
+        start = text.rfind("{", 0, key_pos)
+        if start < 0:
+            return None
+
+        depth = 0
+        in_string = False
+        escape = False
+        for index in range(start, len(text)):
+            ch = text[index]
+            if in_string:
+                if escape:
+                    escape = False
+                elif ch == "\\":
+                    escape = True
+                elif ch == '"':
+                    in_string = False
+                continue
+
+            if ch == '"':
+                in_string = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return text[start:index + 1]
+        return None
+
+    def extract_review_candidates_from_response(self, text):
+        """Parse review candidates from the assistant response."""
+        if not text or "xanylabeling_review_candidates" not in text:
+            return []
+
+        json_candidates = []
+        for match in re.finditer(
+            r"```(?:json)?\s*([\s\S]*?)```",
+            text,
+            flags=re.IGNORECASE,
+        ):
+            block = match.group(1).strip()
+            if "xanylabeling_review_candidates" in block:
+                json_candidates.append(block)
+
+        loose_json = self.extract_json_object_near_key(
+            text, "xanylabeling_review_candidates"
+        )
+        if loose_json:
+            json_candidates.append(loose_json)
+
+        for json_text in json_candidates:
+            try:
+                data = json.loads(json_text)
+            except Exception:
+                continue
+
+            candidates = data.get("xanylabeling_review_candidates", [])
+            if isinstance(candidates, list):
+                return candidates
+
+        return []
+
+    def get_image_size_for_review(self, image_path, data=None):
+        """Get image size from JSON data first, then from the image file."""
+        if isinstance(data, dict):
+            width = data.get("imageWidth")
+            height = data.get("imageHeight")
+            if width and height:
+                return int(width), int(height)
+
+        try:
+            with Image.open(image_path) as img:
+                width, height = img.size
+                return int(width), int(height)
+        except Exception:
+            return None, None
+
+    def normalize_review_bbox(self, bbox, image_width=None, image_height=None):
+        """Normalize bbox into clipped [x1, y1, x2, y2] absolute coordinates."""
+        if not isinstance(bbox, (list, tuple)) or len(bbox) < 4:
+            return None
+
+        try:
+            x1, y1, x2, y2 = [float(v) for v in bbox[:4]]
+        except Exception:
+            return None
+
+        if x2 < x1:
+            x1, x2 = x2, x1
+        if y2 < y1:
+            y1, y2 = y2, y1
+
+        if image_width:
+            x1 = max(0.0, min(float(image_width), x1))
+            x2 = max(0.0, min(float(image_width), x2))
+        if image_height:
+            y1 = max(0.0, min(float(image_height), y1))
+            y2 = max(0.0, min(float(image_height), y2))
+
+        if x2 - x1 < 2 or y2 - y1 < 2:
+            return None
+
+        return [x1, y1, x2, y2]
+
+    def is_chatbot_review_shape(self, shape):
+        """Return True for temporary review shapes previously added by chatbot."""
+        if not isinstance(shape, dict):
+            return False
+        label = str(shape.get("label", ""))
+        attributes = shape.get("attributes", {}) or {}
+        review_meta = shape.get("chatbot_review", {}) or {}
+        return (
+            label.startswith("AI_REVIEW_")
+            or attributes.get("source") == "chatbot_review"
+            or review_meta.get("source") == "chatbot_review"
+        )
+
+    def candidate_to_review_shape(self, candidate, index, image_width, image_height):
+        """Convert one parsed model candidate into an X-AnyLabeling rectangle shape."""
+        if not isinstance(candidate, dict):
+            return None
+
+        action = str(candidate.get("action", "review") or "review").strip()
+        action = re.sub(r"[^A-Za-z0-9_\-]+", "_", action)[:40] or "review"
+        label = str(candidate.get("label", "object") or "object").strip()
+        label = re.sub(r"\s+", "_", label)[:80] or "object"
+        bbox = candidate.get("bbox") or candidate.get("box")
+        if bbox is None and isinstance(candidate.get("points"), list):
+            points = candidate.get("points")
+            try:
+                xs = [float(p[0]) for p in points if len(p) >= 2]
+                ys = [float(p[1]) for p in points if len(p) >= 2]
+                if xs and ys:
+                    bbox = [min(xs), min(ys), max(xs), max(ys)]
+            except Exception:
+                bbox = None
+
+        bbox = self.normalize_review_bbox(bbox, image_width, image_height)
+        if not bbox:
+            return None
+
+        x1, y1, x2, y2 = bbox
+        reason = str(candidate.get("reason", "") or "")[:300]
+        confidence = candidate.get("confidence", None)
+        try:
+            if confidence is not None:
+                confidence = float(confidence)
+        except Exception:
+            confidence = None
+
+        # Vision-language models are often weak at exact pixel localization.
+        # To avoid polluting the labeling canvas with obviously wrong boxes,
+        # only high-confidence candidates are written back as temporary marks.
+        if confidence is None or confidence < 0.50:
+            return None
+
+        review_label = f"AI_REVIEW_{action}_{label}"
+        return {
+            "label": review_label,
+            "score": confidence,
+            "points": [
+                [x1, y1],
+                [x2, y1],
+                [x2, y2],
+                [x1, y2],
+            ],
+            "group_id": None,
+            # Keep the canvas clean: detailed reasons are stored in the JSON
+            # metadata below, not rendered as a large overlay on the image.
+            "description": "",
+            "difficult": True,
+            "shape_type": "rectangle",
+            "flags": {},
+            "attributes": {},
+            "kie_linking": [],
+            "chatbot_review": {
+                "source": "chatbot_review",
+                "status": "unconfirmed",
+                "action": action,
+                "suggested_label": label,
+                "reason": reason,
+                "candidate_index": index,
+            },
+        }
+
+    def load_or_create_label_data_for_review(self, image_path):
+        """Load same-name label JSON, or create a minimal one for review marks."""
+        json_path = self.get_annotation_file_path(image_path)
+        data = None
+
+        if json_path:
+            try:
+                with open(json_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception as e:
+                logger.warning(f"Failed to load annotation JSON for review: {e}")
+                data = None
+
+        if not isinstance(data, dict):
+            base, _ = os.path.splitext(image_path)
+            json_path = base + ".json"
+            image_width, image_height = self.get_image_size_for_review(image_path)
+            data = {
+                "version": __version__,
+                "flags": {},
+                "shapes": [],
+                "imagePath": os.path.basename(image_path),
+                "imageData": None,
+                "imageHeight": image_height or 0,
+                "imageWidth": image_width or 0,
+                "description": "",
+                "checked": False,
+            }
+
+        if not isinstance(data.get("shapes"), list):
+            data["shapes"] = []
+        if not data.get("imagePath"):
+            data["imagePath"] = os.path.basename(image_path)
+        if "flags" not in data or not isinstance(data.get("flags"), dict):
+            data["flags"] = {}
+        if "imageData" not in data:
+            data["imageData"] = None
+        if "version" not in data:
+            data["version"] = __version__
+
+        image_width, image_height = self.get_image_size_for_review(image_path, data)
+        if image_width and image_height:
+            data["imageWidth"] = image_width
+            data["imageHeight"] = image_height
+
+        return json_path, data, image_width, image_height
+
+    def apply_review_candidates_to_current_image(self, assistant_text):
+        """
+        Add temporary AI_REVIEW_* rectangles to the current image label JSON.
+        Existing temporary chatbot review marks are cleared first, so a new
+        answer will not leave outdated or wrongly placed AI_REVIEW boxes behind.
+        """
+        image_path = self.parent().filename if self.parent() else None
+        if not image_path or not os.path.exists(image_path):
+            return 0
+
+        if not assistant_text or "xanylabeling_review_candidates" not in assistant_text:
+            return 0
+
+        candidates = self.extract_review_candidates_from_response(assistant_text)
+
+        json_path, data, image_width, image_height = self.load_or_create_label_data_for_review(
+            image_path
+        )
+        if not json_path:
+            return 0
+
+        existing_shapes = data.get("shapes", []) or []
+        kept_shapes = [
+            shape for shape in existing_shapes
+            if not self.is_chatbot_review_shape(shape)
+        ]
+        removed = len(existing_shapes) - len(kept_shapes)
+        data["shapes"] = kept_shapes
+
+        added = 0
+        for index, candidate in enumerate(candidates, start=1):
+            shape = self.candidate_to_review_shape(
+                candidate, index, image_width, image_height
+            )
+            if shape:
+                data["shapes"].append(shape)
+                added += 1
+
+        if added <= 0 and removed <= 0:
+            return 0
+
+        data["checked"] = False
+        data["chat_history"] = self.chat_history
+        review_note = (
+            f"Chatbot refreshed temporary AI_REVIEW candidates. "
+            f"Added: {added}; removed old: {removed}. "
+            "They are not confirmed labels and require manual verification."
+        )
+        data["chatbot_review_note"] = review_note
+        data["chatbot_review_candidates"] = candidates
+
+        try:
+            with open(json_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            logger.error(f"Failed to save chatbot review candidates: {e}")
+            return 0
+
+        return added + removed
+
+    def return_to_labeling_canvas_after_review(self, image_path):
+        """Reload current image so newly added review marks appear on the canvas."""
+        try:
+            if not self.parent() or not image_path:
+                return
+            self.parent().load_file(image_path)
+            QApplication.processEvents()
+            self.update_image_preview()
+            # Keep the chatbot dialog open. The user can read the Chinese
+            # review explanation while checking the temporary canvas marks.
+            self.raise_()
+            self.activateWindow()
+        except Exception as e:
+            logger.error(f"Failed to reload labeling canvas: {e}")
+
     def open_image_file_or_folder(self, mode="image"):
         """Open an image file or image folder"""
         if mode == "image":
@@ -1283,19 +1786,32 @@ class ChatbotDialog(QDialog):
                 animation.start()
                 final_text = self.loading_message.content_label.text()
 
+            raw_final_text = final_text
+            display_text = self.strip_review_candidates_json(raw_final_text)
+
             # Store reference to loading message for removal
             loading_message_to_remove = self.loading_message
             self.loading_message = None
 
-            # Add the final message first
-            self.add_message("assistant", final_text)
+            # Add the final message first. The machine-readable JSON block is
+            # hidden from the chat UI, but it is still used below to create
+            # temporary review marks on the labeling canvas.
+            self.add_message("assistant", display_text)
+
+            review_added_count = self.apply_review_candidates_to_current_image(
+                raw_final_text
+            )
 
             # Then remove the loading message after adding the final message
             loading_message_to_remove.setParent(None)
             loading_message_to_remove.deleteLater()
 
-            # Set dirty flag
-            if self.parent().filename:
+            if review_added_count > 0 and self.parent().filename:
+                self.return_to_labeling_canvas_after_review(
+                    self.parent().filename
+                )
+            elif self.parent().filename:
+                # Keep original behavior when no canvas review mark was saved.
                 self.parent().set_dirty()
 
         # Reset streaming state
@@ -1475,6 +1991,9 @@ class ChatbotDialog(QDialog):
             if "<image>" in self.batch_prompt:
                 with open(filename, "rb") as f:
                     image_data = base64.b64encode(f.read()).decode("utf-8")
+                prompt_text = self.build_message_text_with_annotation_context(
+                    self.batch_prompt, filename
+                )
                 messages.append(
                     {
                         "role": "user",
@@ -1485,7 +2004,7 @@ class ChatbotDialog(QDialog):
                                     "url": f"data:image/jpeg;base64,{image_data}"
                                 },
                             },
-                            {"type": "text", "text": self.batch_prompt},
+                            {"type": "text", "text": prompt_text},
                         ],
                     }
                 )
@@ -2099,6 +2618,9 @@ class ChatbotDialog(QDialog):
                             image_data = base64.b64encode(
                                 image_file.read()
                             ).decode("utf-8")
+                            message_text = self.build_message_text_with_annotation_context(
+                                msg["content"], msg["image"]
+                            )
                             messages.append(
                                 {
                                     "role": msg["role"],
@@ -2111,7 +2633,7 @@ class ChatbotDialog(QDialog):
                                         },
                                         {
                                             "type": "text",
-                                            "text": msg["content"],
+                                            "text": message_text,
                                         },
                                     ],
                                 }
@@ -2175,7 +2697,8 @@ class ChatbotDialog(QDialog):
                     content = chunk.choices[0].delta.content
                     self.stream_handler.append_text(content)
 
-            logger.debug(f"User\n{messages[-1]['content']}")
+            if messages:
+                logger.debug(f"User\n{messages[-1]['content']}")
             logger.debug(
                 f"Assistant\n{self.stream_handler.get_current_message()}\n"
             )

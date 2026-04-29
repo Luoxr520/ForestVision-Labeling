@@ -19,8 +19,10 @@ try:
     except ImportError:
         from supervision.detection.utils import mask_to_polygons
     from ultralytics import YOLOE as _YOLOE
-    from ultralytics.models.yolo.yoloe.predict_vp import YOLOEVPSegPredictor
-
+    try:
+        from ultralytics.models.yolo.yoloe.predict_vp import YOLOEVPSegPredictor
+    except ImportError:
+        from ultralytics.models.yolo.yoloe.predict import YOLOEVPSegPredictor
     YOLOE_AVAILABLE = True
 except ImportError:
     YOLOE_AVAILABLE = False
